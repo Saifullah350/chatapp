@@ -1,0 +1,101 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function owns(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function validName(name) {
+      return name is string && name.size() >= 1 && name.size() <= 60;
+    }
+
+    function validText(text) {
+      return text is string && text.size() >= 1 && text.size() <= 2000;
+    }
+
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function messagePath(first, second, id) {
+      return /databases/$(database)/documents/inboxes/$(first)/peers/$(second)/messages/$(id);
+    }
+
+    function previewPath(first, second) {
+      let id = first + '_' + second;
+      return /databases/$(database)/documents/chatPreviews/$(id);
+    }
+
+    match /users/{uid} {
+      allow get: if owns(uid);
+      allow create, update: if owns(uid)
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'email'])
+        && request.resource.data.uid == uid
+        && validName(request.resource.data.name)
+        && request.resource.data.email == request.auth.token.email;
+    }
+
+    match /directory/{uid} {
+      allow read: if signedIn();
+      allow create, update: if owns(uid)
+        && request.resource.data.keys().hasOnly(['name'])
+        && validName(request.resource.data.name)
+        && getAfter(userPath(uid)).data.name == request.resource.data.name;
+    }
+
+    match /chatPreviews/{chatId} {
+      function validPreview(data) {
+        let first = data.members[0];
+        let second = data.members[1];
+        let path = messagePath(first, second, data.lastMessageId);
+        let message = getAfter(path).data;
+        return data.members.size() == 2
+          && first != second
+          && chatId == first + '_' + second
+          && request.auth.uid in data.members
+          && !exists(path)
+          && message.senderId == request.auth.uid
+          && message.text == data.lastMessage
+          && message.timestamp == request.time;
+      }
+
+      allow read: if signedIn() && request.auth.uid in resource.data.members;
+      allow create, update: if signedIn()
+        && request.resource.data.keys().hasOnly(['members', 'lastMessage', 'lastMessageId', 'timestamp'])
+        && request.resource.data.members is list
+        && request.resource.data.lastMessageId is string
+        && request.resource.data.timestamp == request.time
+        && validText(request.resource.data.lastMessage)
+        && validPreview(request.resource.data);
+    }
+
+    match /inboxes/{first}/peers/{second}/messages/{messageId} {
+      function participant() {
+        return signedIn() && first != second
+          && (request.auth.uid == first || request.auth.uid == second);
+      }
+
+      function previewMatches() {
+        let preview = getAfter(previewPath(first, second)).data;
+        return preview.members == [first, second]
+          && preview.timestamp == request.time
+          && preview.lastMessageId == messageId
+          && preview.lastMessage == request.resource.data.text;
+      }
+
+      allow read: if participant();
+      allow create: if participant()
+        && exists(userPath(first))
+        && exists(userPath(second))
+        && request.resource.data.keys().hasOnly(['senderId', 'text', 'timestamp'])
+        && request.resource.data.senderId == request.auth.uid
+        && validText(request.resource.data.text)
+        && request.resource.data.timestamp == request.time
+        && previewMatches();
+    }
+  }
+}
